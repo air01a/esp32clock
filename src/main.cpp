@@ -35,7 +35,8 @@ const char* TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 // Bluetooth (BLE, service UART Nordic) actif après le démarrage et après un
 // appui long pour régler les paramètres, puis éteint. Commandes : voir handleCommand().
-// Un code à 6 chiffres affiché à l'écran doit être envoyé avant tout réglage.
+// À chaque connexion, un code à 6 chiffres s'affiche à l'écran et doit être
+// envoyé avant tout réglage.
 const char* BLE_NAME = "Horloge ESP32";
 const unsigned long BLE_WINDOW_MS = 5UL * 60 * 1000;
 
@@ -757,6 +758,7 @@ char blePin[7] = "";
 bool bleAuthenticated = false;
 volatile bool bleConnectionChanged = false;   // positionné par les callbacks BLE
 unsigned long blePinLockUntil = 0;
+bool blePinVisible = false;   // code affiché : client connecté, pas encore authentifié
 
 // Ouvre une fenêtre Bluetooth de BLE_WINDOW_MS (la prolonge si déjà ouverte)
 void startBLE() {
@@ -768,12 +770,11 @@ void startBLE() {
       Serial.printf("❌ BLE start failed: %s\n", status.toString());
       return;
     }
-    sprintf(blePin, "%06lu", (unsigned long)(esp_random() % 1000000));
     bleAuthenticated = false;
     bleActive = true;
   }
   bleStartTime = millis();
-  Serial.printf("✅ BLE \"%s\" active for %lu min, code %s\n", BLE_NAME, BLE_WINDOW_MS / 60000, blePin);
+  Serial.printf("✅ BLE \"%s\" active for %lu min\n", BLE_NAME, BLE_WINDOW_MS / 60000);
 }
 
 void stopBLE() {
@@ -781,6 +782,7 @@ void stopBLE() {
   BLE.end();   // mémoire du contrôleur conservée : un appui long peut relancer le Bluetooth
   bleActive = false;
   bleAuthenticated = false;
+  blePinVisible = false;
   Serial.println("🔕 BLE stopped");
 }
 
@@ -874,11 +876,23 @@ void handleBLE() {
   static String line;
   if (!bleActive) return;
 
-  // Toute connexion ou déconnexion oblige à renvoyer le code
+  // Toute connexion ou déconnexion oblige à renvoyer le code ;
+  // une nouvelle connexion tire un nouveau code
   if (bleConnectionChanged) {
     bleConnectionChanged = false;
     bleAuthenticated = false;
     line = "";
+    if (bleStream.isConnected()) {
+      sprintf(blePin, "%06lu", (unsigned long)(esp_random() % 1000000));
+      Serial.printf("📶 BLE client connected, code %s\n", blePin);
+    }
+  }
+
+  // Le code n'est affiché qu'en attente de saisie : redessin quand cela change
+  bool pinVisible = bleStream.isConnected() && !bleAuthenticated;
+  if (pinVisible != blePinVisible) {
+    blePinVisible = pinVisible;
+    lastWasNight = -1;
   }
 
   while (bleStream.available()) {
@@ -897,16 +911,21 @@ void handleBLE() {
   }
 }
 
-// Pastille "BT" + code en bas de l'écran, sur la colline (aucune étoile ni astre)
+// Pastille "BT" en bas de l'écran, sur la colline (aucune étoile ni astre),
+// avec le code tant qu'un client connecté ne l'a pas saisi
 void drawBLEIndicator() {
-  const int w = 124, h = 22, x = (SCREEN_W - w) / 2 + 20, y = SCREEN_H - h - 4;
+  const int w = blePinVisible ? 124 : 40, h = 22;
+  const int x = blePinVisible ? (SCREEN_W - w) / 2 + 20 : 160, y = SCREEN_H - h - 4;
   tft.fillRoundRect(x, y, w, h, 6, RGB565(0, 90, 220));
   tft.setFont();
   tft.setTextSize(2);
   tft.setTextColor(0xFFFF);
   tft.setCursor(x + 8, y + 4);
-  tft.print("BT ");
-  tft.print(blePin);
+  tft.print("BT");
+  if (blePinVisible) {
+    tft.print(" ");
+    tft.print(blePin);
+  }
 }
 
 // === NTP SYNC ===
