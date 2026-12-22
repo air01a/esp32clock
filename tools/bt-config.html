@@ -63,11 +63,17 @@
 <body>
 <main>
   <h1>Réglages de l'horloge</h1>
-  <p class="sub">Le Bluetooth de l'horloge reste actif 5&nbsp;minutes après son démarrage (pastille «&nbsp;BT&nbsp;» en haut à droite de l'écran).</p>
+  <p class="sub">Le Bluetooth de l'horloge reste actif 5&nbsp;minutes après son démarrage ou après un appui long. Le code à saisir est affiché en bas de l'écran (pastille «&nbsp;BT&nbsp;»).</p>
 
   <div class="card">
     <div class="status"><span class="dot" id="dot"></span><span id="status">Non connecté</span></div>
     <button id="connect">Se connecter à l'horloge</button>
+    <fieldset id="pinForm" disabled hidden>
+      <label for="pin">Code affiché sur l'horloge</label>
+      <input id="pin" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6 chiffres">
+      <div class="actions"><button id="sendPin">Valider</button></div>
+      <div class="msg" id="pinMsg"></div>
+    </fieldset>
   </div>
 
   <div class="card">
@@ -112,7 +118,9 @@ function log(line) { $("log").textContent += line + "\n"; }
 function setStatus(text, connected) {
   $("status").textContent = text;
   $("dot").classList.toggle("on", connected);
-  $("form").disabled = !connected;
+  $("form").disabled = true;
+  $("pinForm").disabled = !connected;
+  $("pinForm").hidden = !connected;
   $("connect").textContent = connected ? "Se déconnecter" : "Se connecter à l'horloge";
 }
 
@@ -196,17 +204,43 @@ async function connect() {
     tx.addEventListener("characteristicvaluechanged", onNotification);
     await tx.startNotifications();
     setStatus("Connecté à " + (device.name || "l'horloge"), true);
-
-    const reply = await send("get");
-    if (reply.startsWith("OK")) {
-      fillForm(parseSettings(reply));
-      showMessage("");
-    } else {
-      showMessage(reply, "err");
-    }
+    $("pin").value = "";
+    $("pinMsg").textContent = "";
+    $("pin").focus();
   } catch (e) {
     if (e.name !== "NotFoundError") showMessage("Connexion impossible : " + e.message, "err");
     setStatus("Non connecté", false);
+  }
+}
+
+// Envoie le code puis lit les réglages
+async function sendPin() {
+  const code = $("pin").value.trim();
+  if (!/^[0-9]{6}$/.test(code)) {
+    $("pinMsg").textContent = "Le code fait 6 chiffres.";
+    $("pinMsg").className = "msg err";
+    return;
+  }
+  $("sendPin").disabled = true;
+  try {
+    let reply = await send("pin=" + code);
+    if (!reply.startsWith("OK")) {
+      $("pinMsg").textContent = reply.replace(/^ERR\s*/, "");
+      $("pinMsg").className = "msg err";
+      return;
+    }
+    $("pinForm").hidden = true;
+    reply = await send("get");
+    if (!reply.startsWith("OK")) { showMessage(reply, "err"); return; }
+    fillForm(parseSettings(reply));
+    $("form").disabled = false;
+    showMessage("");
+  } catch (e) {
+    $("pinMsg").textContent = "Erreur : " + e.message;
+    $("pinMsg").className = "msg err";
+  } finally {
+    // L'horloge impose 2 s entre deux essais
+    setTimeout(() => { $("sendPin").disabled = false; }, 2000);
   }
 }
 
@@ -239,6 +273,8 @@ $("connect").addEventListener("click", () => {
   else connect();
 });
 $("save").addEventListener("click", save);
+$("sendPin").addEventListener("click", sendPin);
+$("pin").addEventListener("keydown", (e) => { if (e.key === "Enter") sendPin(); });
 </script>
 </body>
 </html>

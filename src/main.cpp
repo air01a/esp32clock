@@ -33,8 +33,9 @@ const char* WIFI_PASSWORD = WIFI_PASSWORD_VALUE;
 const char* NTP_SERVER = "pool.ntp.org";
 const char* TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";
 
-// Bluetooth (BLE, service UART Nordic) actif après le démarrage pour régler
-// les paramètres, puis éteint. Commandes : voir handleCommand().
+// Bluetooth (BLE, service UART Nordic) actif après le démarrage et après un
+// appui long pour régler les paramètres, puis éteint. Commandes : voir handleCommand().
+// Un code à 6 chiffres affiché à l'écran doit être envoyé avant tout réglage.
 const char* BLE_NAME = "Horloge ESP32";
 const unsigned long BLE_WINDOW_MS = 5UL * 60 * 1000;
 
@@ -747,29 +748,44 @@ int parseTime(const String &value) {
 }
 
 // === BLUETOOTH ===
+const unsigned long BLE_PIN_RETRY_MS = 2000;   // attente imposée après un code faux
+
 BLEStream bleStream;
 bool bleActive = false;
 unsigned long bleStartTime = 0;
+char blePin[7] = "";
+bool bleAuthenticated = false;
+volatile bool bleConnectionChanged = false;   // positionné par les callbacks BLE
+unsigned long blePinLockUntil = 0;
 
+// Ouvre une fenêtre Bluetooth de BLE_WINDOW_MS (la prolonge si déjà ouverte)
 void startBLE() {
-  BTStatus status = bleStream.begin(BLE_NAME);
-  if (!status) {
-    Serial.printf("❌ BLE start failed: %s\n", status.toString());
-    return;
+  if (!bleActive) {
+    bleStream.onConnect([](const BLEConnInfo &) { bleConnectionChanged = true; });
+    bleStream.onDisconnect([](const BLEConnInfo &, uint8_t) { bleConnectionChanged = true; });
+    BTStatus status = bleStream.begin(BLE_NAME);
+    if (!status) {
+      Serial.printf("❌ BLE start failed: %s\n", status.toString());
+      return;
+    }
+    sprintf(blePin, "%06lu", (unsigned long)(esp_random() % 1000000));
+    bleAuthenticated = false;
+    bleActive = true;
   }
-  bleActive = true;
   bleStartTime = millis();
-  Serial.printf("✅ BLE \"%s\" active for %lu min\n", BLE_NAME, BLE_WINDOW_MS / 60000);
+  Serial.printf("✅ BLE \"%s\" active for %lu min, code %s\n", BLE_NAME, BLE_WINDOW_MS / 60000, blePin);
 }
 
 void stopBLE() {
   bleStream.end();
-  BLE.end(true);   // libère la mémoire du contrôleur Bluetooth
+  BLE.end();   // mémoire du contrôleur conservée : un appui long peut relancer le Bluetooth
   bleActive = false;
+  bleAuthenticated = false;
   Serial.println("🔕 BLE stopped");
 }
 
 // Commandes (une par ligne) :
+//   pin=XXXXXX                   code affiché à l'écran, obligatoire en premier
 //   get                          réglages courants
 //   day=HH:MM                    heure de passage au jour
 //   night=HH:MM                  heure de passage à la nuit
@@ -780,17 +796,33 @@ void handleCommand(String cmd) {
   cmd.trim();
   cmd.toLowerCase();
   if (cmd.length() == 0) return;
-  Serial.printf("📶 BLE command: %s\n", cmd.c_str());
+  Serial.printf("📶 BLE command: %s\n", cmd.startsWith("pin=") ? "pin=******" : cmd.c_str());
+
+  if (cmd == "help") {
+    bleStream.println("pin=XXXXXX | get | day=HH:MM | night=HH:MM | display=digital|analog|button | format=12|24");
+    return;
+  }
+  if (cmd.startsWith("pin=")) {
+    if (millis() < blePinLockUntil) {
+      bleStream.println("ERR patiente avant un nouvel essai");
+    } else if (cmd.substring(4) == blePin) {
+      bleAuthenticated = true;
+      bleStream.println("OK");
+    } else {
+      blePinLockUntil = millis() + BLE_PIN_RETRY_MS;
+      bleStream.println("ERR code incorrect");
+    }
+    return;
+  }
+  if (!bleAuthenticated) {
+    bleStream.println("ERR code requis : pin=XXXXXX");
+    return;
+  }
 
   if (cmd == "get") {
     bleStream.println("OK " + settingsText());
     return;
   }
-  if (cmd == "help") {
-    bleStream.println("get | day=HH:MM | night=HH:MM | display=digital|analog|button | format=12|24");
-    return;
-  }
-
   int eq = cmd.indexOf('=');
   String key = eq < 0 ? cmd : cmd.substring(0, eq);
   String value = eq < 0 ? "" : cmd.substring(eq + 1);
@@ -842,6 +874,13 @@ void handleBLE() {
   static String line;
   if (!bleActive) return;
 
+  // Toute connexion ou déconnexion oblige à renvoyer le code
+  if (bleConnectionChanged) {
+    bleConnectionChanged = false;
+    bleAuthenticated = false;
+    line = "";
+  }
+
   while (bleStream.available()) {
     char c = bleStream.read();
     if (c == '\n' || c == '\r') {
@@ -858,13 +897,16 @@ void handleBLE() {
   }
 }
 
+// Pastille "BT" + code en bas de l'écran, sur la colline (aucune étoile ni astre)
 void drawBLEIndicator() {
-  tft.fillRoundRect(214, 4, 22, 14, 4, RGB565(0, 90, 220));
+  const int w = 124, h = 22, x = (SCREEN_W - w) / 2 + 20, y = SCREEN_H - h - 4;
+  tft.fillRoundRect(x, y, w, h, 6, RGB565(0, 90, 220));
   tft.setFont();
-  tft.setTextSize(1);
+  tft.setTextSize(2);
   tft.setTextColor(0xFFFF);
-  tft.setCursor(219, 7);
-  tft.print("BT");
+  tft.setCursor(x + 8, y + 4);
+  tft.print("BT ");
+  tft.print(blePin);
 }
 
 // === NTP SYNC ===
@@ -973,8 +1015,9 @@ void loop() {
     lastWasNight = -1;
     Serial.printf("👆 Touch: %s\n", analogDisplay ? "analog" : "digital");
   } else if (touch == TOUCH_LONG) {
-    Serial.println("👆 Long touch: NTP sync");
+    Serial.println("👆 Long touch: NTP sync + Bluetooth");
     if (syncTimeWithNTP()) lastNTPSync = millis();
+    startBLE();
     // L'écran a été effacé par le message de connexion
     lastWasNight = -1;
   } else if (!toggleDayNight && millis() - lastClockUpdate < 1000) {

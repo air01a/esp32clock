@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Réglage de l'horloge ESP32 en Bluetooth (BLE, service UART Nordic).
 
-Le Bluetooth de l'horloge n'est actif que 5 minutes après son démarrage.
+Le Bluetooth de l'horloge n'est actif que 5 minutes après son démarrage ou
+après un appui long. Le code à 6 chiffres affiché à l'écran est demandé à la connexion.
 
 Usage :
   python3 bt_config.py                         menu de réglage (Entrée = valeur actuelle)
@@ -10,6 +11,7 @@ Usage :
   python3 bt_config.py display=analog          digital | analog | button
   python3 bt_config.py format=24               heure sur 12 ou 24 h
   python3 bt_config.py -i                      mode interactif (commandes brutes)
+  python3 bt_config.py --pin 123456 ...        code donné en argument
 
 Dépendance : pip install bleak
 """
@@ -71,6 +73,7 @@ def parse_args():
                         help="afficher les réglages sans les modifier")
     parser.add_argument("-i", "--interactive", action="store_true",
                         help="envoyer des commandes à la main")
+    parser.add_argument("-p", "--pin", help="code à 6 chiffres affiché sur l'horloge")
     parser.add_argument("-t", "--timeout", type=float, default=10.0,
                         help="durée de recherche de l'horloge en secondes (défaut : 10)")
     args = parser.parse_args()
@@ -167,6 +170,20 @@ def print_settings(settings):
     print(f"Format de l'heure : {settings['format']} h")
 
 
+async def authenticate(clock, pin):
+    """Envoie le code ; le redemande en cas d'erreur s'il n'a pas été donné en argument."""
+    while True:
+        code = pin or await ask("Code affiché sur l'horloge : ")
+        reply = await clock.send(f"pin={code}")
+        if reply.startswith("OK"):
+            return
+        message = reply.removeprefix("ERR").strip()
+        if pin:
+            sys.exit(f"Code refusé : {message}")
+        print(f"  {message}")
+        await asyncio.sleep(2)   # l'horloge impose 2 s entre deux essais
+
+
 async def interactive(clock):
     print("Commandes : get, day=HH:MM, night=HH:MM, display=digital|analog|button, format=12|24, help. Ligne vide pour quitter.")
     while True:
@@ -190,6 +207,7 @@ async def main():
         clock = Clock(client)
         await client.start_notify(NUS_TX, clock.on_notify)
         print(f"Connecté à {device.name or device.address}")
+        await authenticate(clock, args.pin)
 
         if args.interactive:
             await interactive(clock)
