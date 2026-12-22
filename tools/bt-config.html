@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Réglages horloge</title>
+<!--
+  Réglage de l'horloge ESP32 en Bluetooth (Web Bluetooth, service UART Nordic).
+  Fonctionne dans Chrome (Android, PC, Mac), pas sur iPhone.
+  La page doit être servie en https:// ou depuis http://localhost.
+-->
+<style>
+  :root {
+    --bg: #f3f5f9; --card: #ffffff; --text: #1b2330; --muted: #6b7686;
+    --border: #d9dee7; --accent: #1f6fe0; --accent-text: #ffffff;
+    --ok: #1d8a4e; --err: #c23b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #10141b; --card: #1a2029; --text: #e6eaf0; --muted: #8f9aab;
+      --border: #2c3440; --accent: #4b8ef0; --accent-text: #ffffff;
+      --ok: #4cc07f; --err: #ef6b6b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 420px; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 0.92rem; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 18px; margin-bottom: 16px;
+  }
+  .status { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.on { background: var(--ok); }
+  label { display: block; font-weight: 600; margin: 14px 0 6px; }
+  label:first-child { margin-top: 0; }
+  input, select {
+    width: 100%; padding: 10px 12px; font: inherit; color: var(--text);
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .hint { color: var(--muted); font-size: 0.85rem; margin-top: 4px; }
+  button {
+    width: 100%; padding: 12px; font: inherit; font-weight: 600; border: 0; border-radius: 10px;
+    background: var(--accent); color: var(--accent-text); cursor: pointer;
+  }
+  button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--border); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  fieldset { border: 0; padding: 0; margin: 0; }
+  fieldset:disabled { opacity: 0.5; }
+  .actions { margin-top: 18px; }
+  .msg { min-height: 1.4em; margin-top: 12px; font-size: 0.92rem; }
+  .msg.ok { color: var(--ok); }
+  .msg.err { color: var(--err); }
+  details { color: var(--muted); font-size: 0.85rem; }
+  pre { white-space: pre-wrap; word-break: break-word; margin: 8px 0 0; font-size: 0.8rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Réglages de l'horloge</h1>
+  <p class="sub">Le Bluetooth de l'horloge reste actif 5&nbsp;minutes après son démarrage (pastille «&nbsp;BT&nbsp;» en haut à droite de l'écran).</p>
+
+  <div class="card">
+    <div class="status"><span class="dot" id="dot"></span><span id="status">Non connecté</span></div>
+    <button id="connect">Se connecter à l'horloge</button>
+  </div>
+
+  <div class="card">
+    <fieldset id="form" disabled>
+      <label for="day">Passage au jour</label>
+      <input type="time" id="day" required>
+      <label for="night">Passage à la nuit</label>
+      <input type="time" id="night" required>
+      <label for="display">Affichage</label>
+      <select id="display">
+        <option value="digital">Chiffres</option>
+        <option value="analog">Aiguilles</option>
+        <option value="button">Au choix, par appui court sur le bouton</option>
+      </select>
+      <label for="format">Format de l'heure</label>
+      <select id="format">
+        <option value="24">24 h (14:30)</option>
+        <option value="12">12 h (02:30)</option>
+      </select>
+      <p class="hint">Le double appui (jour / nuit) et l'appui long (synchro) restent toujours actifs.</p>
+      <div class="actions"><button id="save">Enregistrer</button></div>
+      <div class="msg" id="msg"></div>
+    </fieldset>
+  </div>
+
+  <details><summary>Journal</summary><pre id="log"></pre></details>
+</main>
+
+<script>
+const NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";   // écriture vers l'horloge
+const NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";   // notifications de l'horloge
+
+const $ = (id) => document.getElementById(id);
+let device = null, rx = null;
+let current = null;          // réglages lus sur l'horloge
+let rxBuffer = "";
+let pending = null;          // { resolve, timer } de la commande en cours
+
+function log(line) { $("log").textContent += line + "\n"; }
+
+function setStatus(text, connected) {
+  $("status").textContent = text;
+  $("dot").classList.toggle("on", connected);
+  $("form").disabled = !connected;
+  $("connect").textContent = connected ? "Se déconnecter" : "Se connecter à l'horloge";
+}
+
+function showMessage(text, kind) {
+  $("msg").textContent = text;
+  $("msg").className = "msg " + (kind || "");
+}
+
+// "OK day=09:00 night=19:45 display=button" -> { day, night, display }
+function parseSettings(line) {
+  const settings = {};
+  for (const part of line.replace(/^OK\s*/, "").split(/\s+/)) {
+    const [key, value] = part.split("=");
+    if (key && value) settings[key] = value;
+  }
+  return settings;
+}
+
+function onNotification(event) {
+  rxBuffer += new TextDecoder().decode(event.target.value);
+  let index;
+  while ((index = rxBuffer.indexOf("\n")) >= 0) {
+    const line = rxBuffer.slice(0, index).trim();
+    rxBuffer = rxBuffer.slice(index + 1);
+    if (!line) continue;
+    log("← " + line);
+    if (pending) {
+      clearTimeout(pending.timer);
+      const { resolve } = pending;
+      pending = null;
+      resolve(line);
+    }
+  }
+}
+
+// Envoie une commande et attend la ligne de réponse
+function send(command) {
+  return new Promise(async (resolve, reject) => {
+    pending = { resolve, timer: setTimeout(() => { pending = null; reject(new Error("pas de réponse")); }, 4000) };
+    log("→ " + command);
+    const data = new TextEncoder().encode(command + "\n");
+    try {
+      if (rx.properties.write) await rx.writeValueWithResponse(data);
+      else await rx.writeValueWithoutResponse(data);
+    } catch (e) {
+      clearTimeout(pending.timer);
+      pending = null;
+      reject(e);
+    }
+  });
+}
+
+function fillForm(settings) {
+  current = settings;
+  $("day").value = settings.day;
+  $("night").value = settings.night;
+  $("display").value = settings.display;
+  $("format").value = settings.format;
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    showMessage("Ce navigateur ne gère pas le Bluetooth web : utilise Chrome sur Android ou PC.", "err");
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      // Nom et UUID ne tiennent pas tous deux dans l'annonce BLE : accepter l'un ou l'autre
+      filters: [{ services: [NUS_SERVICE] }, { namePrefix: "Horloge" }],
+      optionalServices: [NUS_SERVICE],
+    });
+    device.addEventListener("gattserverdisconnected", () => {
+      setStatus("Déconnecté", false);
+      rx = null;
+    });
+    setStatus("Connexion…", false);
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(NUS_SERVICE);
+    rx = await service.getCharacteristic(NUS_RX);
+    const tx = await service.getCharacteristic(NUS_TX);
+    tx.addEventListener("characteristicvaluechanged", onNotification);
+    await tx.startNotifications();
+    setStatus("Connecté à " + (device.name || "l'horloge"), true);
+
+    const reply = await send("get");
+    if (reply.startsWith("OK")) {
+      fillForm(parseSettings(reply));
+      showMessage("");
+    } else {
+      showMessage(reply, "err");
+    }
+  } catch (e) {
+    if (e.name !== "NotFoundError") showMessage("Connexion impossible : " + e.message, "err");
+    setStatus("Non connecté", false);
+  }
+}
+
+async function save() {
+  const wanted = { day: $("day").value, night: $("night").value, display: $("display").value, format: $("format").value };
+  if (!wanted.day || !wanted.night) { showMessage("Renseigne les deux heures.", "err"); return; }
+  if (wanted.day >= wanted.night) { showMessage("Le jour doit commencer avant la nuit.", "err"); return; }
+
+  // L'horloge refuse un jour après la nuit : si le nouveau jour dépasse
+  // l'ancienne nuit, envoyer la nuit en premier.
+  const order = wanted.day >= current.night ? ["night", "day", "display", "format"] : ["day", "night", "display", "format"];
+  $("save").disabled = true;
+  try {
+    for (const key of order) {
+      if (wanted[key] === current[key]) continue;
+      const reply = await send(key + "=" + wanted[key]);
+      if (!reply.startsWith("OK")) { showMessage(reply.replace(/^ERR\s*/, ""), "err"); return; }
+      fillForm(parseSettings(reply));
+    }
+    showMessage("Réglages enregistrés.", "ok");
+  } catch (e) {
+    showMessage("Erreur : " + e.message, "err");
+  } finally {
+    $("save").disabled = false;
+  }
+}
+
+$("connect").addEventListener("click", () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  else connect();
+});
+$("save").addEventListener("click", save);
+</script>
+</body>
+</html>
